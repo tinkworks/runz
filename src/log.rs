@@ -103,7 +103,8 @@ fn is_torn(text: &[u8]) -> bool {
     if text.len() <= START.len() {
         return START.starts_with(text);
     }
-    let cut_short = |err: serde_json::Error| err.is_eof();
+    // A number cut after its point or sign is no early end to `serde_json`, but an error at the last byte.
+    let cut_short = |err: serde_json::Error| err.is_eof() || err.column() >= text.len();
     text.starts_with(START) && serde_json::from_slice::<serde::de::IgnoredAny>(text).is_err_and(cut_short)
 }
 
@@ -251,13 +252,21 @@ mod tests {
             r#"{"format":1,"time":0,"tool":"x","host":"m1"}"#,
             r#"{"trees":[1],"threshold":0.5}"#,
             r#"{"trees":[1"#,
+            r#"{"format":1,"time":x,"tool":"x"}"#,
             "some text",
             "0",
         ] {
             assert!(parse(other.as_bytes()).is_err(), "{other}");
             assert!(parse(&[&line(&full()), other.as_bytes()].concat()).is_err(), "{other}");
         }
-        for torn in [&b"{"[..], b"{\"format\":1,\"to", b"\0\0\0", b"{\"format\":1,\0\0"] {
+        for torn in [
+            &b"{"[..],
+            b"{\"format\":1,\"to",
+            b"{\"format\":1,\"metrics\":{\"a\":-",
+            b"{\"format\":1,\"metrics\":{\"a\":4.",
+            b"\0\0\0",
+            b"{\"format\":1,\0\0",
+        ] {
             assert!(parse(torn).expect("torn").torn);
         }
     }
