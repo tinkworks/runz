@@ -80,31 +80,44 @@ fn contents(file: &mut File) -> Result<Vec<u8>, LogError> {
 
 /// The runs in the bytes of a log. Never panics, whatever they are.
 pub fn parse(bytes: &[u8]) -> Result<Log, LogError> {
-    let mut log = Log::default();
+    parse_to(bytes).map(|(log, _)| log)
+}
+
+/// The runs in the bytes of a log, and how many of its bytes hold them: all, but for a torn last line
+/// and for zeros at the end, which some file systems leave for bytes that never got to the disk.
+fn parse_to(bytes: &[u8]) -> Result<(Log, usize), LogError> {
+    let zeros = bytes.iter().rev().take_while(|&&b| b == 0).count();
+    let bytes = bytes.get(..bytes.len() - zeros).unwrap_or_default();
+    let mut log = Log { runs: Vec::new(), torn: false };
+    let mut end = 0;
     for (line, text) in (1..).zip(bytes.split_inclusive(|&b| b == b'\n')) {
         let whole = text.strip_suffix(b"\n");
-        match (parse_line(line, whole.unwrap_or(text)), whole) {
-            (Ok(run), _) => log.runs.push(run),
-            (Err(_), None) if is_torn(text) => log.torn = true,
-            (Err(err), _) => return Err(err),
+        match parse_line(line, whole.unwrap_or(text)) {
+            Ok(run) => log.runs.push(run),
+            Err(_) if whole.is_none() && is_torn(text) => {
+                log.torn = true;
+                break;
+            }
+            Err(err) => return Err(err),
         }
+        end += text.len();
     }
-    Ok(log)
+    // Zeros alone are the start of a line of which nothing got to the disk.
+    log.torn |= zeros > 0 && end == bytes.len() && (bytes.is_empty() || bytes.ends_with(b"\n"));
+    Ok((log, end))
 }
 
 /// How every line starts that [`append`] writes.
 const START: &[u8] = b"{\"format\":";
 
-/// Whether `text` is a line of a log that was cut short, and not a whole line or some other file. Zeros
-/// at its end are what some file systems leave for bytes that never got to the disk.
+/// Whether `text` is a line of a log that was cut short, and not a whole line or some other file.
 fn is_torn(text: &[u8]) -> bool {
-    let zeros = text.iter().rev().take_while(|&&b| b == 0).count();
-    let text = text.get(..text.len() - zeros).unwrap_or_default();
     if text.len() <= START.len() {
         return START.starts_with(text);
     }
-    // A number cut after its point or sign is no early end to `serde_json`, but an error at the last byte.
-    let cut_short = |err: serde_json::Error| err.is_eof() || err.column() >= text.len();
+    // To `serde_json` a number that is cut after its point, sign or `e` is wrong, not cut.
+    let in_number = matches!(text.last(), Some(b'.' | b'-' | b'+' | b'e' | b'E'));
+    let cut_short = |err: serde_json::Error| err.is_eof() || (in_number && err.column() >= text.len());
     text.starts_with(START) && serde_json::from_slice::<serde::de::IgnoredAny>(text).is_err_and(cut_short)
 }
 
@@ -143,11 +156,8 @@ pub fn append(path: &Path, run: &Run) -> Result<usize, LogError> {
     let mut file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
     file.lock()?;
     let bytes = contents(&mut file)?;
-    let log = parse(&bytes)?;
-    let mut end = bytes.len();
-    if log.torn {
-        end = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |at| at + 1);
-    } else if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+    let (log, end) = parse_to(&bytes)?;
+    if end > 0 && bytes.get(end - 1) != Some(&b'\n') {
         line.insert(0, b'\n');
     }
     if (end + line.len()) as u64 > MAX_LOG {
@@ -252,6 +262,9 @@ mod tests {
             r#"{"format":1,"time":0,"tool":"x","host":"m1"}"#,
             r#"{"trees":[1],"threshold":0.5}"#,
             r#"{"trees":[1"#,
+            r#"{"format":1,"time":0,"tool":"x",}"#,
+            r#"{"format":1,"time":0,"tool":"x"}}"#,
+            r#"{"format":1,"time":0,"tool":"x"}x"#,
             r#"{"format":1,"time":x,"tool":"x"}"#,
             "some text",
             "0",
@@ -269,6 +282,22 @@ mod tests {
         ] {
             assert!(parse(torn).expect("torn").torn);
         }
+    }
+
+    #[test]
+    fn zeros_after_the_last_run_are_not_part_of_the_log() {
+        let whole = line(&full());
+        let unbroken = &whole[..whole.len() - 1];
+        for (bytes, runs, torn, kept) in [
+            ([&whole, &b"\0\0"[..]].concat(), 1, true, whole.len()),
+            ([unbroken, b"\0\0"].concat(), 1, false, unbroken.len()),
+            ([&whole, &whole[..30], b"\0"].concat(), 1, true, whole.len()),
+            (b"\0".to_vec(), 0, true, 0),
+        ] {
+            let (log, end) = parse_to(&bytes).expect("read");
+            assert_eq!((log.runs.len(), log.torn, end), (runs, torn, kept));
+        }
+        assert!(parse(&[b"\0\n", &whole[..]].concat()).is_err(), "zeros elsewhere are an error");
     }
 
     /// The reader's other test is `fuzz/`; this one runs with every build.
