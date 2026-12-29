@@ -9,7 +9,10 @@ repository = "https://github.com/tinkworks/runz"
 publish = false
 
 [dependencies]
-clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "env"] }
+# The log is JSON lines. `float_roundtrip`: a metric reads back as the number that was written.
+serde = { version = "1", default-features = false, features = ["std", "derive"] }
+serde_json = { version = "1", default-features = false, features = ["std", "float_roundtrip"] }
 
 [lints.rust]
 unsafe_code = "forbid"

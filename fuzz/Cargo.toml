@@ -1,0 +1,25 @@
+# The fuzz target of the log's reader (cargo fuzz, libFuzzer). Its own workspace and lockfile, on the
+# nightly pinned in rust-toolchain.toml here; the main crate never builds it.
+[package]
+name = "runz-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "FSL-1.1-ALv2"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+members = ["."]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+runz = { path = ".." }
+
+[[bin]]
+name = "log"
+path = "fuzz_targets/log.rs"
+test = false
+doc = false
+bench = false
