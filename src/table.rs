@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 
 use crate::run::{Code, Run};
 
-/// How much of an id a list shows, in characters after any `sha256:`; [`compare`] shows it whole.
+/// How much of a hash a list shows, in characters; [`compare`] shows it whole.
 const SHORT: usize = 12;
 
 /// A table of `runs`, each with its number: one row per run and one column per metric.
@@ -32,57 +32,89 @@ pub fn list(runs: &[(usize, &Run)]) -> String {
 }
 
 /// A table of two runs, each with its number: what differs, then every metric with its change.
+/// Parameters and metrics are named as in the log, `params.<name>` and `metrics.<name>`.
 pub fn compare(a: (usize, &Run), b: (usize, &Run)) -> String {
     let ((a_number, a), (b_number, b)) = (a, b);
     let mut rows = vec![vec!["time (UTC)".to_owned(), utc(a.time), utc(b.time), String::new()]];
-    let mut differ = |name: &str, a: Option<String>, b: Option<String>| {
-        if a != b {
-            rows.push(vec![name.to_owned(), a.unwrap_or_default(), b.unwrap_or_default(), String::new()]);
-        }
-    };
-    differ("tool", Some(a.tool.clone()), Some(b.tool.clone()));
-    differ("recipe", a.recipe.clone(), b.recipe.clone());
-    differ("dataset", a.dataset.clone(), b.dataset.clone());
-    differ("code", a.code.as_ref().map(ToString::to_string), b.code.as_ref().map(ToString::to_string));
-    differ("seed", a.seed.map(|seed| seed.to_string()), b.seed.map(|seed| seed.to_string()));
-    differ("model", a.model.clone(), b.model.clone());
+    differ(&mut rows, "tool", Some(&a.tool), Some(&b.tool));
+    differ(&mut rows, "recipe", a.recipe.as_ref(), b.recipe.as_ref());
+    differ(&mut rows, "dataset", a.dataset.as_ref(), b.dataset.as_ref());
+    differ(&mut rows, "code", a.code.as_ref(), b.code.as_ref());
+    differ(&mut rows, "seed", a.seed.as_ref(), b.seed.as_ref());
+    differ(&mut rows, "model", a.model.as_ref(), b.model.as_ref());
     for name in a.params.keys().chain(b.params.keys()).collect::<BTreeSet<_>>() {
-        differ(name, a.params.get(name).map(ToString::to_string), b.params.get(name).map(ToString::to_string));
+        differ(&mut rows, &format!("params.{name}"), a.params.get(name), b.params.get(name));
     }
     for name in a.metrics.keys().chain(b.metrics.keys()).collect::<BTreeSet<_>>() {
         let (a, b) = (a.metrics.get(name), b.metrics.get(name));
         let change = a.zip(b).map(|(a, b)| change(*a, *b)).unwrap_or_default();
-        rows.push(vec![
-            name.clone(),
-            a.map(ToString::to_string).unwrap_or_default(),
-            b.map(ToString::to_string).unwrap_or_default(),
-            change,
-        ]);
+        rows.push(vec![format!("metrics.{name}"), shown(a), shown(b), change]);
     }
     table(&[String::new(), format!("run {a_number}"), format!("run {b_number}"), "change".to_owned()], rows.into_iter())
 }
 
-/// `b - a` with its sign, to 6 digits: more would show the rounding of the subtraction.
+/// Adds a row if `a` and `b` differ; if they look the same all the same (the text `4` and the number 4), as JSON.
+fn differ<T: PartialEq + ToString + serde::Serialize>(rows: &mut Vec<Vec<String>>, name: &str, a: Option<&T>, b: Option<&T>) {
+    if a == b {
+        return;
+    }
+    let mut row = vec![name.to_owned(), shown(a), shown(b), String::new()];
+    if let [_, a_shown, b_shown, _] = &mut row[..]
+        && a_shown == b_shown
+    {
+        *a_shown = serde_json::to_string(&a).unwrap_or_default();
+        *b_shown = serde_json::to_string(&b).unwrap_or_default();
+    }
+    rows.push(row);
+}
+
+fn shown<T: ToString>(value: Option<&T>) -> String {
+    value.map(ToString::to_string).unwrap_or_default()
+}
+
+/// `b - a` with its sign, to 6 digits or to the last whole number: more would show the rounding of the
+/// subtraction.
 fn change(a: f64, b: f64) -> String {
     let change = b - a;
     if change == 0.0 {
         return "0".to_owned();
     }
-    let rounded: f64 = format!("{change:.5e}").parse().unwrap_or(change);
+    let rounded = if change.abs() >= 1e5 { change.round() } else { format!("{change:.5e}").parse().unwrap_or(change) };
     format!("{rounded:+}")
 }
 
+/// The start of a hash; anything else, such as a recipe's name, is kept whole.
 fn short(id: &str) -> String {
-    let id = id.strip_prefix("sha256:").unwrap_or(id);
-    // A name such as `secret-trees` is kept: only a hash can be told from its start.
-    if id.len() > SHORT && id.bytes().all(|b| b.is_ascii_hexdigit()) { id.chars().take(SHORT).collect() } else { id.to_owned() }
+    let hash = id.strip_prefix("sha256:").unwrap_or(id);
+    if matches!(hash.len(), 40 | 64) && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        hash.chars().take(SHORT).collect()
+    } else {
+        id.to_owned()
+    }
+}
+
+/// `text` with a `\` before each character that Markdown would not show as it is. A `_` inside a word is
+/// shown as it is.
+fn escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut before = None;
+    let mut rest = text.chars().peekable();
+    while let Some(c) = rest.next() {
+        let in_word = before.is_some_and(char::is_alphanumeric) && rest.peek().is_some_and(|c| c.is_alphanumeric());
+        if matches!(c, '\\' | '|' | '<' | '&' | '*' | '`' | '[' | ']' | '~') || (c == '_' && !in_word) {
+            out.push('\\');
+        }
+        out.push(c);
+        before = Some(c);
+    }
+    out
 }
 
 fn table(head: &[String], rows: impl Iterator<Item = Vec<String>>) -> String {
     let mut cells: Vec<Vec<String>> = vec![head.to_vec()];
     cells.extend(rows);
     for cell in cells.iter_mut().flatten() {
-        *cell = cell.replace('\\', "\\\\").replace('|', "\\|");
+        *cell = escape(cell);
     }
     let widths: Vec<usize> = (0..head.len())
         .map(|column| cells.iter().filter_map(|row| row.get(column)).map(|cell| cell.chars().count()).max().unwrap_or(0).max(3))
@@ -170,14 +202,56 @@ mod tests {
         assert_eq!(
             compare((1, &a), (2, &b)),
             "\
-|            | run 1            | run 2            | change |
-| ---------- | ---------------- | ---------------- | ------ |
-| time (UTC) | 1970-01-01 00:00 | 1970-01-01 00:00 |        |
-| depth      | 4                | 6                |        |
-| gone       | 2                |                  |        |
-| recall     | 0.1              | 0.3              | +0.2   |
-| same       | 1                | 1                | 0      |
+|                | run 1            | run 2            | change |
+| -------------- | ---------------- | ---------------- | ------ |
+| time (UTC)     | 1970-01-01 00:00 | 1970-01-01 00:00 |        |
+| params.depth   | 4                | 6                |        |
+| metrics.gone   | 2                |                  |        |
+| metrics.recall | 0.1              | 0.3              | +0.2   |
+| metrics.same   | 1                | 1                | 0      |
 "
         );
+    }
+
+    #[test]
+    fn a_comparison_hides_no_difference_that_looks_like_none() {
+        let mut a = Run::new("tot eval", 0);
+        a.params.insert("depth".to_owned(), Value::Text("4".to_owned()));
+        a.code = Some(Code { revision: "ab".to_owned(), dirty: None });
+        let mut b = a.clone();
+        b.params.insert("depth".to_owned(), Value::Integer(4));
+        b.code = Some(Code { revision: "ab".to_owned(), dirty: Some(false) });
+        let table = compare((1, &a), (2, &b));
+        for cell in [r#"| "4" "#, "| 4 ", "| ab (changed or not: unknown) ", "| ab  "] {
+            assert!(table.contains(cell), "{cell}: {table}");
+        }
+    }
+
+    #[test]
+    fn a_change_is_exact_for_whole_numbers_and_shows_no_rounding() {
+        for (a, b, shown) in [
+            (1_000_000.0, 2_234_567.0, "+1234567"),
+            (0.1, 0.3, "+0.2"),
+            (0.3, 0.1, "-0.2"),
+            (5.0, 5.0, "0"),
+            (0.0, 1e-9, "+0.000000001"),
+            (0.0, 99_999.5, "+99999.5"),
+        ] {
+            assert_eq!(change(a, b), shown);
+        }
+    }
+
+    #[test]
+    fn only_a_hash_is_cut() {
+        for id in ["20261229132801", "secret-trees.json", "sha256:short", ""] {
+            assert_eq!(short(id), id);
+        }
+        assert_eq!(short(&"ab".repeat(20)), "abababababab");
+    }
+
+    #[test]
+    fn markdown_shows_a_cell_as_it_is() {
+        assert_eq!(escape(r"a|b\c <secret> *x* `y` [z] &lt; ~w~"), r"a\|b\\c \<secret> \*x\* \`y\` \[z\] \&lt; \~w\~");
+        assert_eq!(escape("roc_auc _x_"), r"roc_auc \_x\_");
     }
 }

@@ -47,7 +47,7 @@ One JSON object per line, one line per run, oldest first. Lines are added and ne
 | `tool` | text | what ran, such as `tot train` |
 | `dataset` | text | the version id of the dataset |
 | `recipe` | text | the recipe's name or id |
-| `params` | object | parameters: numbers, texts, `true` or `false` |
+| `params` | object | parameters: numbers, texts, `true` or `false`; a whole number (64 bits, signed) has no decimal point and keeps every digit |
 | `code` | object | `revision`, the commit, and `dirty`, whether it had changes on top |
 | `seed` | number | the seed, a whole number |
 | `metrics` | object | what was measured: finite numbers |
@@ -56,8 +56,8 @@ One JSON object per line, one line per run, oldest first. Lines are added and ne
 A text is 1 to 1,024 bytes with no control character, a line at most 1 MiB and a log at most 256 MiB.
 A field that isn't listed is an error, so any change to this table raises `format`. A line that can't
 be read stops the reader, which names it: nothing is skipped quietly, and nothing is added to such a log.
-The one exception is a torn last line, with no line break, that a stopped run left: it is left out, and
-the next run cuts it off.
+The one exception is a torn last line, the start of a run that was stopped while it wrote: it is left
+out, and the next run cuts it off.
 
 ## Fuzzing the reader
 

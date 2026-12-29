@@ -108,3 +108,14 @@ fn runs_added_at_the_same_time_are_all_kept() {
     assert_eq!(numbers, (1..=80).collect::<Vec<_>>());
     assert_eq!(runz::read(&log.0).expect("read").runs.len(), 80);
 }
+
+/// A mixed-up path must not cost the file it names.
+#[test]
+fn a_file_that_is_not_a_log_is_left_as_it_is() {
+    let log = Scratch::new("other");
+    for other in [r#"{"trees":[1],"threshold":0.5}"#, r#"{"format":1,"time":0,"tool":"x","host":"m1"}"#, "notes"] {
+        std::fs::write(&log.0, other).expect("write");
+        runz::append(&log.0, &eval(0.5)).expect_err("not a log");
+        assert_eq!(std::fs::read_to_string(&log.0).expect("read"), other);
+    }
+}

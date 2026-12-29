@@ -1,8 +1,9 @@
 //! The file: read it whole, or add one line to it.
 //!
-//! A line counts once its line break is written, so a run that was stopped while it wrote leaves a
-//! torn last line and nothing worse: a reader leaves it out, and the next [`append`] cuts it off. That
-//! is the only thing ever removed.
+//! A process that was stopped while it wrote leaves a torn last line and nothing worse: the start of a
+//! run, with no line break. A reader leaves it out, and the next [`append`] cuts it off. That is the
+//! only thing ever removed. A last line that is whole counts, with or without its line break, and one
+//! that is anything else is an error like any other line: the file may not be a log at all.
 
 use std::fmt;
 use std::fs::{File, OpenOptions};
@@ -22,7 +23,7 @@ pub const MAX_LOG: u64 = 1 << 28;
 pub struct Log {
     /// The runs, oldest first. A run's number is its place here, from 1; it never changes.
     pub runs: Vec<Run>,
-    /// Whether the last line is torn: it has no line break and is not a run. It is not in `runs`.
+    /// Whether the last line is torn: the start of a run, cut short. It is not in `runs`.
     pub torn: bool,
 }
 
@@ -84,12 +85,26 @@ pub fn parse(bytes: &[u8]) -> Result<Log, LogError> {
         let whole = text.strip_suffix(b"\n");
         match (parse_line(line, whole.unwrap_or(text)), whole) {
             (Ok(run), _) => log.runs.push(run),
-            // Only a line that can't be read whole is torn; one of a newer format is not.
-            (Err(LogError::Malformed { .. }), None) => log.torn = true,
+            (Err(_), None) if is_torn(text) => log.torn = true,
             (Err(err), _) => return Err(err),
         }
     }
     Ok(log)
+}
+
+/// How every line starts that [`append`] writes.
+const START: &[u8] = b"{\"format\":";
+
+/// Whether `text` is a line of a log that was cut short, and not a whole line or some other file. Zeros
+/// at its end are what some file systems leave for bytes that never got to the disk.
+fn is_torn(text: &[u8]) -> bool {
+    let zeros = text.iter().rev().take_while(|&&b| b == 0).count();
+    let text = text.get(..text.len() - zeros).unwrap_or_default();
+    if text.len() <= START.len() {
+        return START.starts_with(text);
+    }
+    let cut_short = |err: serde_json::Error| err.is_eof();
+    text.starts_with(START) && serde_json::from_slice::<serde::de::IgnoredAny>(text).is_err_and(cut_short)
 }
 
 fn parse_line(line: usize, text: &[u8]) -> Result<Run, LogError> {
@@ -114,7 +129,8 @@ fn parse_line(line: usize, text: &[u8]) -> Result<Run, LogError> {
 /// Adds `run` to the log at `path`, which is made if it isn't there, and returns the run's number.
 ///
 /// Processes that add at the same time wait for each other. The log is read first: one that can't be
-/// read is left as it is, and so is one that the run doesn't fit.
+/// read is left as it is, and so is one that the run doesn't fit. If the write fails, the file is cut
+/// back to what it was.
 pub fn append(path: &Path, run: &Run) -> Result<usize, LogError> {
     run.check().map_err(|err| LogError::Invalid(None, err))?;
     let mut line = serde_json::to_vec(run).map_err(io::Error::from)?;
@@ -138,8 +154,11 @@ pub fn append(path: &Path, run: &Run) -> Result<usize, LogError> {
     }
     file.set_len(end as u64)?;
     file.seek(SeekFrom::Start(end as u64))?;
-    file.write_all(&line)?;
-    file.sync_all()?;
+    if let Err(err) = file.write_all(&line).and_then(|()| file.sync_all()) {
+        // Else the run could count although the caller was told that it doesn't, and adds it again.
+        let _ = file.set_len(end as u64);
+        return Err(err.into());
+    }
     Ok(log.runs.len() + 1)
 }
 
@@ -152,7 +171,8 @@ mod tests {
         let mut run = Run::new("tot train", 1_798_550_000);
         run.dataset = Some("sha256:ab".to_owned());
         run.recipe = Some("secret-trees".to_owned());
-        run.params.insert("depth".to_owned(), Value::Number(4.0));
+        run.params.insert("depth".to_owned(), Value::Integer(9_007_199_254_740_993));
+        run.params.insert("rate".to_owned(), Value::Number(4.0));
         run.params.insert("allow_real".to_owned(), Value::Bool(false));
         run.params.insert("positive".to_owned(), Value::Text("secret".to_owned()));
         run.code = Some(Code { revision: "0123".to_owned(), dirty: Some(true) });
@@ -181,7 +201,7 @@ mod tests {
     fn format_1_is_this() {
         let text = concat!(
             r#"{"format":1,"time":1798550000,"tool":"tot train","dataset":"sha256:ab","recipe":"secret-trees","#,
-            r#""params":{"allow_real":false,"depth":4.0,"positive":"secret"},"code":{"revision":"0123","dirty":true},"#,
+            r#""params":{"allow_real":false,"depth":9007199254740993,"positive":"secret","rate":4.0},"code":{"revision":"0123","dirty":true},"#,
             r#""seed":18446744073709551615,"metrics":{"recall":0.30000000000000004},"model":"sha256:cd"}"#,
             "\n"
         );
@@ -221,8 +241,25 @@ mod tests {
         assert!(with(r#"{"format":1,"time":0,"tool":""}"#).starts_with("line 2: tool: "));
         assert!(with(r#"{"format":1,"time":0,"tool":"a\nb"}"#).starts_with("line 2: tool: "));
         assert!(with(&" ".repeat(MAX_LINE + 1)).starts_with("line 2: longer"));
-        // The last line of a newer format is not torn: it must not be cut off.
-        assert!(parse(br#"{"format":2,"new":[]}"#).is_err());
+    }
+
+    /// [`append`] cuts a torn line off, so nothing whole and no other file may be taken for one.
+    #[test]
+    fn a_last_line_that_is_not_the_start_of_a_run_is_not_torn() {
+        for other in [
+            r#"{"format":2,"new":[]}"#,
+            r#"{"format":1,"time":0,"tool":"x","host":"m1"}"#,
+            r#"{"trees":[1],"threshold":0.5}"#,
+            r#"{"trees":[1"#,
+            "some text",
+            "0",
+        ] {
+            assert!(parse(other.as_bytes()).is_err(), "{other}");
+            assert!(parse(&[&line(&full()), other.as_bytes()].concat()).is_err(), "{other}");
+        }
+        for torn in [&b"{"[..], b"{\"format\":1,\"to", b"\0\0\0", b"{\"format\":1,\0\0"] {
+            assert!(parse(torn).expect("torn").torn);
+        }
     }
 
     /// The reader's other test is `fuzz/`; this one runs with every build.

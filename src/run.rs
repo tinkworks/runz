@@ -51,6 +51,8 @@ pub struct Run {
 #[serde(untagged)]
 pub enum Value {
     Bool(bool),
+    /// A whole number, written with no decimal point, so that every digit is kept.
+    Integer(i64),
     Number(f64),
     Text(String),
 }
@@ -121,7 +123,7 @@ impl Run {
             match value {
                 Value::Text(value) => text("params", Some(value))?,
                 Value::Number(value) if !value.is_finite() => return Err(Invalid::NotFinite("params")),
-                Value::Number(_) | Value::Bool(_) => {}
+                Value::Number(_) | Value::Integer(_) | Value::Bool(_) => {}
             }
         }
         for (name, value) in &self.metrics {
@@ -145,6 +147,7 @@ impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Bool(value) => value.fmt(f),
+            Self::Integer(value) => value.fmt(f),
             Self::Number(value) => value.fmt(f),
             Self::Text(value) => f.write_str(value),
         }
@@ -154,6 +157,10 @@ impl fmt::Display for Value {
 impl fmt::Display for Code {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.revision)?;
-        f.write_str(if self.dirty == Some(true) { " (changed)" } else { "" })
+        f.write_str(match self.dirty {
+            Some(true) => " (changed)",
+            Some(false) => "",
+            None => " (changed or not: unknown)",
+        })
     }
 }
