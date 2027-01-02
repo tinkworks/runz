@@ -14,7 +14,7 @@ pub fn list(runs: &[(usize, &Run)]) -> String {
     let mut head: Vec<String> = ["run", "time (UTC)", "tool", "recipe", "dataset", "code", "model"].map(str::to_owned).to_vec();
     head.extend(metrics.iter().map(|&name| name.to_owned()));
     let rows = runs.iter().map(|(number, run)| {
-        let id = |id: Option<&String>| id.map(|id| short(id)).unwrap_or_default();
+        let id = |id: Option<&String>| id.map_or_default(|id| short(id));
         let code = run.code.as_ref().map(|code| Code { revision: short(&code.revision), ..code.clone() }.to_string());
         let mut row = vec![
             number.to_string(),
@@ -25,7 +25,7 @@ pub fn list(runs: &[(usize, &Run)]) -> String {
             code.unwrap_or_default(),
             id(run.model.as_ref()),
         ];
-        row.extend(metrics.iter().map(|&name| run.metrics.get(name).map(ToString::to_string).unwrap_or_default()));
+        row.extend(metrics.iter().map(|&name| run.metrics.get(name).map_or_default(ToString::to_string)));
         row
     });
     table(&head, rows)
@@ -47,7 +47,7 @@ pub fn compare(a: (usize, &Run), b: (usize, &Run)) -> String {
     }
     for name in a.metrics.keys().chain(b.metrics.keys()).collect::<BTreeSet<_>>() {
         let (a, b) = (a.metrics.get(name), b.metrics.get(name));
-        let change = a.zip(b).map(|(a, b)| change(*a, *b)).unwrap_or_default();
+        let change = a.zip(b).map_or_default(|(a, b)| change(*a, *b));
         rows.push(vec![format!("metrics.{name}"), shown(a), shown(b), change]);
     }
     table(&[String::new(), format!("run {a_number}"), format!("run {b_number}"), "change".to_owned()], rows.into_iter())
@@ -69,7 +69,7 @@ fn differ<T: PartialEq + ToString + serde::Serialize>(rows: &mut Vec<Vec<String>
 }
 
 fn shown<T: ToString>(value: Option<&T>) -> String {
-    value.map(ToString::to_string).unwrap_or_default()
+    value.map_or_default(ToString::to_string)
 }
 
 /// `b - a` with its sign, to 6 digits or to the last whole number: more would show the rounding of the
